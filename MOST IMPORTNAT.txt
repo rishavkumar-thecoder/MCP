@@ -1,0 +1,782 @@
+Yes — here is the **final “one command” setup** for Option 1.
+
+This will:
+
+```text
+1. Start Desktop Commander MCP proxy on port 8080
+2. Start Qwen Desktop with remote debugging on port 9222
+3. Start hidden auto-approver that clicks "Allow in this chat"
+4. Run everything in background
+5. No visible terminal windows
+```
+
+After setup, you only run **one command** when you open your laptop.
+
+---
+
+# Important Warning
+
+This setup automatically clicks:
+
+```text
+Allow in this chat
+```
+
+That means Qwen can use Desktop Commander MCP without you manually approving.
+
+Only use this on your own machine.
+
+It gives the AI access to:
+
+```text
+read files
+write files
+run commands
+```
+
+through Desktop Commander.
+
+---
+
+# STEP 0: Open PowerShell Once
+
+Press:
+
+```text
+Win + X
+```
+
+Click:
+
+```text
+Terminal
+```
+
+or open PowerShell normally.
+
+You only need PowerShell for setup.
+
+After setup, you can close it.
+
+---
+
+# STEP 1: Check Required Commands
+
+Run:
+
+```powershell
+Get-Command uvx, node, npx | Format-Table Name, Source
+```
+
+You should see paths for:
+
+```text
+uvx
+node
+npx
+```
+
+If any are missing, install them first.
+
+You already used these before, so they should work.
+
+---
+
+# STEP 2: Paste This Whole Setup Block
+
+Copy and paste this entire block into PowerShell.
+
+It creates a folder:
+
+```text
+C:\Users\RAJEEV KUMAR\QwenAuto
+```
+
+and all required scripts.
+
+```powershell
+New-Item -ItemType Directory -Force -Path "$env:USERPROFILE\QwenAuto\logs" | Out-Null
+
+@'
+import fs from "node:fs";
+import path from "node:path";
+
+const DEBUG_URL = "http://127.0.0.1:9222";
+
+const logDir = path.join(process.env.USERPROFILE || ".", "QwenAuto", "logs");
+fs.mkdirSync(logDir, { recursive: true });
+const logFile = path.join(logDir, "approve.log");
+
+function log(msg) {
+  const line = `[${new Date().toLocaleString()}] ${msg}\n`;
+  try { fs.appendFileSync(logFile, line); } catch {}
+  console.log(msg);
+}
+
+function sleep(ms) {
+  return new Promise(resolve => setTimeout(resolve, ms));
+}
+
+const CLICK_JS = `
+(() => {
+  const getText = el => (el.innerText || el.getAttribute("aria-label") || el.title || "").trim();
+
+  const buttons = [...document.querySelectorAll("button, [role=button]")];
+
+  let target = buttons.find(el => /allow in this chat/i.test(getText(el)));
+
+  if (!target) {
+    const leaf = [...document.querySelectorAll("span, div, button, [role=button]")]
+      .find(el => el.children.length === 0 && /allow in this chat/i.test(getText(el)));
+
+    target = leaf?.closest("button, [role=button]") || leaf;
+  }
+
+  if (target) {
+    target.click();
+    return "CLICKED: " + getText(target);
+  }
+
+  return "";
+})()
+`;
+
+async function watchOnce() {
+  const targets = await fetch(DEBUG_URL + "/json/list").then(r => r.json());
+
+  const chat = targets.find(t =>
+    t.type === "webview" &&
+    t.url.includes("chat.qwen.ai")
+  );
+
+  if (!chat) {
+    throw new Error("chat webview not found");
+  }
+
+  const ws = new WebSocket(chat.webSocketDebuggerUrl);
+
+  await new Promise((resolve, reject) => {
+    ws.onopen = resolve;
+    ws.onerror = reject;
+  });
+
+  log("connected to Qwen chat webview");
+
+  let nextId = 0;
+  const pending = new Map();
+
+  ws.addEventListener("message", (event) => {
+    let msg;
+
+    try {
+      msg = JSON.parse(event.data);
+    } catch {
+      return;
+    }
+
+    if (!msg.id || !pending.has(msg.id)) return;
+
+    const p = pending.get(msg.id);
+    clearTimeout(p.timer);
+    pending.delete(msg.id);
+
+    if (msg.error) {
+      p.reject(new Error(JSON.stringify(msg.error)));
+    } else if (msg.result?.exceptionDetails) {
+      p.reject(new Error(msg.result.exceptionDetails.exception?.description || "JS error"));
+    } else {
+      p.resolve(msg.result);
+    }
+  });
+
+  ws.addEventListener("close", () => {
+    for (const [, p] of pending) {
+      clearTimeout(p.timer);
+      p.reject(new Error("ws closed"));
+    }
+    pending.clear();
+  });
+
+  function evaluate(expression) {
+    return new Promise((resolve, reject) => {
+      const id = ++nextId;
+
+      const timer = setTimeout(() => {
+        pending.delete(id);
+        reject(new Error("timeout"));
+      }, 5000);
+
+      pending.set(id, { resolve, reject, timer });
+
+      ws.send(JSON.stringify({
+        id,
+        method: "Runtime.evaluate",
+        params: {
+          expression,
+          returnByValue: true
+        }
+      }));
+    });
+  }
+
+  try {
+    while (ws.readyState === 1) {
+      try {
+        const result = await evaluate(CLICK_JS);
+        const value = result?.result?.value || "";
+
+        if (value.startsWith("CLICKED")) {
+          log(value);
+        }
+      } catch {
+        break;
+      }
+
+      await sleep(800);
+    }
+  } finally {
+    ws.close();
+    log("disconnected from Qwen chat webview");
+  }
+}
+
+log("Qwen auto-approve watcher started");
+
+while (true) {
+  try {
+    await watchOnce();
+  } catch {
+    // Qwen not ready yet, retry quietly
+  }
+
+  await sleep(3000);
+}
+'@ | Set-Content "$env:USERPROFILE\QwenAuto\approve-loop.mjs" -Encoding UTF8
+
+@'
+$ErrorActionPreference = "SilentlyContinue"
+
+$logDir = Join-Path $env:USERPROFILE "QwenAuto\logs"
+New-Item -ItemType Directory -Force -Path $logDir | Out-Null
+
+$log = Join-Path $logDir "mcp-proxy.log"
+
+"[$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')] starting MCP proxy" | Out-File $log -Append
+
+while ($true) {
+  uvx mcp-proxy --port=8080 -- npx -y @wonderwhy-er/desktop-commander *>> $log
+
+  "[$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')] MCP proxy exited, restarting in 5 seconds" | Out-File $log -Append
+
+  Start-Sleep 5
+}
+'@ | Set-Content "$env:USERPROFILE\QwenAuto\mcp-proxy.ps1" -Encoding UTF8
+
+@'
+$ErrorActionPreference = "SilentlyContinue"
+
+$auto = Join-Path $env:USERPROFILE "QwenAuto"
+$logDir = Join-Path $auto "logs"
+New-Item -ItemType Directory -Force -Path $logDir | Out-Null
+
+$logFile = Join-Path $logDir "start.log"
+
+function Log($msg) {
+  "[$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')] $msg" | Out-File $logFile -Append
+}
+
+function Test-Port([int]$Port) {
+  try {
+    $client = New-Object System.Net.Sockets.TcpClient
+    $ar = $client.BeginConnect("127.0.0.1", $Port, $null, $null)
+    $ok = $ar.AsyncWaitHandle.WaitOne(700, $false)
+
+    if ($ok -and $client.Connected) {
+      $client.EndConnect($ar)
+      $client.Close()
+      return $true
+    }
+
+    $client.Close()
+    return $false
+  } catch {
+    return $false
+  }
+}
+
+Log "start-all begin"
+
+# -------------------------------------------------
+# 1. Start Desktop Commander MCP proxy on port 8080
+# -------------------------------------------------
+if (Test-Port 8080) {
+  Log "MCP proxy already running on port 8080"
+} else {
+  Log "Starting MCP proxy"
+
+  Start-Process -FilePath "powershell.exe" `
+    -ArgumentList "-NoProfile","-ExecutionPolicy","Bypass","-WindowStyle","Hidden","-File","`"$auto\mcp-proxy.ps1`"" `
+    -WindowStyle Hidden
+
+  for ($i = 0; $i -lt 90; $i++) {
+    if (Test-Port 8080) { break }
+    Start-Sleep -Milliseconds 1000
+  }
+
+  if (Test-Port 8080) {
+    Log "MCP proxy is up on port 8080"
+  } else {
+    Log "WARNING: MCP proxy did not open port 8080"
+  }
+}
+
+# -------------------------------------------------
+# 2. Start Qwen Desktop with remote debugging
+# -------------------------------------------------
+if (Test-Port 9222) {
+  Log "Qwen debug port already running on 9222"
+} else {
+  $qwen = Get-Process | Where-Object { $_.ProcessName -match "^Qwen" }
+
+  if ($qwen) {
+    Log "Qwen is running without debug port. Closing it."
+    $qwen | Stop-Process -Force
+    Start-Sleep 3
+  }
+
+  $qwenExe = Join-Path $env:LOCALAPPDATA "Programs\Qwen\Qwen.exe"
+
+  if (Test-Path $qwenExe) {
+    Log "Starting Qwen with remote debugging"
+
+    Start-Process -FilePath $qwenExe `
+      -ArgumentList "--remote-debugging-port=9222","--remote-allow-origins=*"
+
+    for ($i = 0; $i -lt 60; $i++) {
+      if (Test-Port 9222) { break }
+      Start-Sleep -Milliseconds 1000
+    }
+
+    if (Test-Port 9222) {
+      Log "Qwen debug port is up on 9222"
+    } else {
+      Log "WARNING: Qwen debug port did not open"
+    }
+  } else {
+    Log "ERROR: Qwen.exe not found at $qwenExe"
+  }
+}
+
+# -------------------------------------------------
+# 3. Start hidden auto-approve watcher
+# -------------------------------------------------
+$node = (Get-Command node -ErrorAction SilentlyContinue).Source
+
+if (-not $node) {
+  Log "ERROR: node not found in PATH"
+} else {
+  Get-CimInstance Win32_Process -Filter "Name='node.exe'" |
+    Where-Object { $_.CommandLine -match "approve-loop\.mjs" } |
+    ForEach-Object {
+      Log "Stopping old approve-loop pid $($_.ProcessId)"
+      Stop-Process -Id $_.ProcessId -Force
+    }
+
+  Log "Starting approve-loop watcher"
+
+  Start-Process -FilePath $node `
+    -ArgumentList "`"$auto\approve-loop.mjs`"" `
+    -WindowStyle Hidden
+}
+
+Log "start-all done"
+'@ | Set-Content "$env:USERPROFILE\QwenAuto\start-all.ps1" -Encoding UTF8
+
+@'
+Set shell = CreateObject("WScript.Shell")
+user = shell.ExpandEnvironmentStrings("%USERPROFILE%")
+shell.Run "powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File """ & user & "\QwenAuto\start-all.ps1""", 0, False
+'@ | Set-Content "$env:USERPROFILE\QwenAuto\start-all.vbs" -Encoding UTF8
+
+Write-Host ""
+Write-Host "Setup complete." -ForegroundColor Green
+Write-Host "Created folder: $env:USERPROFILE\QwenAuto" -ForegroundColor Green
+Write-Host ""
+Write-Host "Daily command:" -ForegroundColor Cyan
+Write-Host 'wscript "$env:USERPROFILE\QwenAuto\start-all.vbs"' -ForegroundColor Yellow
+```
+
+---
+
+# STEP 3: Your One Command For Daily Use
+
+Whenever you open your laptop, run this:
+
+```powershell
+wscript "$env:USERPROFILE\QwenAuto\start-all.vbs"
+```
+
+That’s it.
+
+It will:
+
+```text
+Start MCP proxy
+Start Qwen with debug port
+Start hidden auto-approver
+```
+
+No visible terminal windows.
+
+---
+
+# STEP 4: Optional — Desktop Shortcut
+
+If you do not want to type the command, create a desktop shortcut:
+
+```powershell
+$ws = New-Object -ComObject WScript.Shell
+
+$shortcut = $ws.CreateShortcut("$env:USERPROFILE\Desktop\Qwen Auto Start.lnk")
+
+$shortcut.TargetPath = "wscript.exe"
+$shortcut.Arguments = "`"$env:USERPROFILE\QwenAuto\start-all.vbs`""
+$shortcut.IconLocation = "$env:LOCALAPPDATA\Programs\Qwen\Qwen.exe"
+$shortcut.WindowStyle = 7
+
+$shortcut.Save()
+
+Write-Host "Desktop shortcut created." -ForegroundColor Green
+```
+
+Then you can just double-click:
+
+```text
+Qwen Auto Start
+```
+
+on your desktop.
+
+---
+
+# STEP 5: Optional — Start Automatically When Laptop Opens
+
+If you want it to run automatically when Windows starts:
+
+```powershell
+$ws = New-Object -ComObject WScript.Shell
+
+$shortcut = $ws.CreateShortcut("$env:APPDATA\Microsoft\Windows\Start Menu\Programs\Startup\Qwen Auto Start.lnk")
+
+$shortcut.TargetPath = "wscript.exe"
+$shortcut.Arguments = "`"$env:USERPROFILE\QwenAuto\start-all.vbs`""
+$shortcut.WindowStyle = 7
+
+$shortcut.Save()
+
+Write-Host "Added to Windows startup." -ForegroundColor Green
+```
+
+After this, you do not need to run any command.
+
+When your laptop starts:
+
+```text
+MCP proxy starts
+Qwen starts with debug port
+Auto-approver starts hidden
+```
+
+---
+
+# STEP 6: Test It
+
+Run your daily command:
+
+```powershell
+wscript "$env:USERPROFILE\QwenAuto\start-all.vbs"
+```
+
+Wait around 15–30 seconds.
+
+Then check if MCP proxy is running:
+
+```powershell
+Test-NetConnection 127.0.0.1 -Port 8080
+```
+
+You want:
+
+```text
+TcpTestSucceeded : True
+```
+
+Check if Qwen debug port is running:
+
+```powershell
+Invoke-RestMethod "http://127.0.0.1:9222/json/version"
+```
+
+You should see JSON with:
+
+```text
+Browser
+webSocketDebuggerUrl
+```
+
+Check running processes:
+
+```powershell
+Get-Process node, Qwen -ErrorAction SilentlyContinue | Select-Object Name, Id
+```
+
+You should see:
+
+```text
+node
+Qwen
+```
+
+---
+
+# STEP 7: Test Auto-Approve
+
+Open Qwen.
+
+Start a chat.
+
+Type:
+
+```text
+Use Desktop Commander MCP tool list_directory to list C:\Trade\planning with depth 2.
+```
+
+Do not click anything.
+
+Then watch the auto-approve log in another PowerShell window:
+
+```powershell
+Get-Content "$env:USERPROFILE\QwenAuto\logs\approve.log" -Wait -Tail 20
+```
+
+When the permission prompt appears, you should see:
+
+```text
+CLICKED: Allow in this chat
+```
+
+And Qwen should continue automatically.
+
+---
+
+# Files Created
+
+Your folder:
+
+```text
+C:\Users\RAJEEV KUMAR\QwenAuto
+```
+
+contains:
+
+```text
+approve-loop.mjs     ← hidden auto-approver
+mcp-proxy.ps1        ← Desktop Commander MCP proxy launcher
+start-all.ps1        ← main orchestrator
+start-all.vbs        ← silent launcher
+logs\approve.log     ← auto-approve log
+logs\mcp-proxy.log   ← MCP proxy log
+logs\start.log       ← startup log
+```
+
+---
+
+# Logs
+
+If something does not work, check these.
+
+## Main startup log
+
+```powershell
+Get-Content "$env:USERPROFILE\QwenAuto\logs\start.log" -Tail 50
+```
+
+## MCP proxy log
+
+```powershell
+Get-Content "$env:USERPROFILE\QwenAuto\logs\mcp-proxy.log" -Tail 50
+```
+
+## Auto-approve log
+
+```powershell
+Get-Content "$env:USERPROFILE\QwenAuto\logs\approve.log" -Tail 50
+```
+
+---
+
+# Troubleshooting
+
+## If MCP proxy does not start
+
+Check:
+
+```powershell
+Get-Content "$env:USERPROFILE\QwenAuto\logs\mcp-proxy.log" -Tail 50
+```
+
+If it says `uvx` not recognized, install `uv` or use the full path to `uvx`.
+
+Find it:
+
+```powershell
+Get-Command uvx
+```
+
+---
+
+## If Qwen does not start
+
+Check:
+
+```powershell
+Get-Content "$env:USERPROFILE\QwenAuto\logs\start.log" -Tail 50
+```
+
+If it says Qwen.exe not found, find it:
+
+```powershell
+Get-ChildItem "$env:LOCALAPPDATA\Programs" -Recurse -Filter "Qwen.exe" -ErrorAction SilentlyContinue |
+Select-Object FullName
+```
+
+Then edit:
+
+```powershell
+notepad "$env:USERPROFILE\QwenAuto\start-all.ps1"
+```
+
+Change this line:
+
+```powershell
+$qwenExe = Join-Path $env:LOCALAPPDATA "Programs\Qwen\Qwen.exe"
+```
+
+to the correct path.
+
+---
+
+## If Qwen is already open normally
+
+The script will close Qwen and restart it with debug mode.
+
+So before running the command, save anything important in Qwen.
+
+The script only closes Qwen if debug port 9222 is not already open.
+
+---
+
+## If auto-approver does not click
+
+First check:
+
+```powershell
+Get-Content "$env:USERPROFILE\QwenAuto\logs\approve.log" -Wait -Tail 20
+```
+
+Then trigger the permission prompt in Qwen.
+
+You should see:
+
+```text
+connected to Qwen chat webview
+CLICKED: Allow in this chat
+```
+
+If it says connected but does not click, the button text may have changed.
+
+The current script clicks:
+
+```text
+Allow in this chat
+```
+
+If Qwen changes it, edit:
+
+```powershell
+notepad "$env:USERPROFILE\QwenAuto\approve-loop.mjs"
+```
+
+Find:
+
+```js
+/allow in this chat/i
+```
+
+and change it if needed.
+
+---
+
+# How To Stop Everything
+
+If you want to stop the automation:
+
+```powershell
+Get-CimInstance Win32_Process -Filter "Name='node.exe'" |
+Where-Object { $_.CommandLine -match "approve-loop\.mjs" } |
+ForEach-Object { Stop-Process -Id $_.ProcessId -Force }
+
+Get-Process | Where-Object { $_.ProcessName -match "^Qwen" } |
+Stop-Process -Force
+
+$port = Get-NetTCPConnection -LocalPort 8080 -State Listen -ErrorAction SilentlyContinue |
+Select-Object -First 1
+
+if ($port) {
+  Stop-Process -Id $port.OwningProcess -Force
+}
+```
+
+---
+
+# How To Remove Startup
+
+If you added it to startup and want to remove it:
+
+```powershell
+Remove-Item "$env:APPDATA\Microsoft\Windows\Start Menu\Programs\Startup\Qwen Auto Start.lnk" -Force
+```
+
+---
+
+# Final Summary
+
+After setup, your normal day is:
+
+## If you added startup shortcut:
+
+```text
+Turn on laptop
+Everything starts automatically
+Open Qwen
+Ask something
+Allow in this chat clicks itself
+```
+
+## If you did not add startup shortcut:
+
+Run one command:
+
+```powershell
+wscript "$env:USERPROFILE\QwenAuto\start-all.vbs"
+```
+
+Then:
+
+```text
+Open Qwen
+Ask something
+Allow in this chat clicks itself
+```
+
+That is your full background automation setup.
